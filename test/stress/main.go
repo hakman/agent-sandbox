@@ -85,6 +85,10 @@ type ClusterInfo struct {
 	Nodes             int    `json:"nodes"`
 	PodCapacity       int    `json:"podCapacity"`
 	PreexistingPods   int    `json:"preexistingPods"`
+
+	// The stress scenario runs node-exporter on the host network of every worker.
+	workerExporter string
+	cilium         bool
 }
 
 // PhaseSummary holds the aggregate results for one phase.
@@ -209,8 +213,7 @@ type Config struct {
 	CollectMetrics  bool          `json:"collectMetrics"`
 	MetricsInterval time.Duration `json:"metricsIntervalNanos"`
 
-	// ProfileAPIServer captures a kube-apiserver CPU profile during each
-	// throughput level (pprof-apiserver-<phase>.pprof).
+	// ProfileAPIServer also profiles one worker during throughput phases.
 	ProfileAPIServer bool `json:"profileAPIServer"`
 
 	// ProfileController captures agent-sandbox-controller CPU and heap
@@ -267,7 +270,7 @@ func run(ctx context.Context) error {
 	flag.IntVar(&cfg.ClientConnections, "client-connections", 1, "Shard the harness's mutating API requests across N HTTP/2 connections; 1 = single connection shared with watches (historical behavior, subject to the apiserver's ~100-streams-per-connection cap)")
 	flag.BoolVar(&cfg.CollectMetrics, "collect-metrics", true, "Whether to scrape Prometheus metrics from the control plane, the sandbox controller, and kubelets to metrics.jsonl.gz")
 	flag.DurationVar(&cfg.MetricsInterval, "metrics-interval", 15*time.Second, "Interval between Prometheus metrics scrapes")
-	flag.BoolVar(&cfg.ProfileAPIServer, "profile-apiserver", true, "Capture a kube-apiserver CPU profile during each throughput level (pprof-apiserver-<phase>.pprof)")
+	flag.BoolVar(&cfg.ProfileAPIServer, "profile-apiserver", true, "Profile kube-apiserver and, during throughput phases, containerd and cilium-agent on one worker")
 	flag.BoolVar(&cfg.ProfileController, "profile-controller", true, "Capture agent-sandbox-controller CPU+heap profiles during the claims-warm burst (best-effort; the controller must run with --enable-pprof / --enable-pprof-debug)")
 	flag.Parse()
 
@@ -503,11 +506,11 @@ func run(ctx context.Context) error {
 
 	// CPU-profile the apiserver during each throughput level (it is the
 	// dominant control-plane CPU consumer under churn).
-	var profiler *apiserverProfiler
+	var profiler *clusterProfiler
 	if cfg.ProfileAPIServer {
-		profiler, err = newAPIServerProfiler(restConfig, cfg.OutputDir)
+		profiler, err = newClusterProfiler(restConfig, cfg.OutputDir, clusterInfo)
 		if err != nil {
-			return fmt.Errorf("failed to build apiserver profiler: %w", err)
+			return fmt.Errorf("failed to build profiler: %w", err)
 		}
 	}
 
@@ -643,11 +646,26 @@ func inspectCluster(ctx context.Context, restConfig *rest.Config, dynamicClient 
 		return nil, fmt.Errorf("listing pods: %w", err)
 	}
 	for i := range podList.Items {
-		nodeName, _, _ := unstructured.NestedString(podList.Items[i].Object, "spec", "nodeName")
+		pod := &podList.Items[i]
+		nodeName, _, _ := unstructured.NestedString(pod.Object, "spec", "nodeName")
 		if _, onControlPlane := controlPlaneNodes[nodeName]; onControlPlane {
 			continue
 		}
 		info.PreexistingPods++
+		if nodeName == "" || pod.GetNamespace() != "kube-system" {
+			continue
+		}
+		labels := pod.GetLabels()
+		if labels["k8s-app"] == "cilium" {
+			info.cilium = true
+		}
+		if info.workerExporter != "" || labels["app.kubernetes.io/name"] != "node-exporter" {
+			continue
+		}
+		if host, _, _ := unstructured.NestedBool(pod.Object, "spec", "hostNetwork"); host {
+			info.workerExporter = pod.GetName()
+			log.Printf("[pprof] worker %s via %s", nodeName, pod.GetName())
+		}
 	}
 
 	return info, nil

@@ -127,7 +127,7 @@ def main():
         if download_file(file_url, out_file_path):
             downloaded += 1
 
-    # CPU profile names depend on the phases that ran, so derive them from
+    # Profile and trace names depend on the phases that ran, so derive them from
     # summary.json. Older runs used a .pb suffix; save either as .pprof.
     summary_path = output_dir / "summary.json"
     if summary_path.exists():
@@ -149,6 +149,14 @@ def main():
                 if download_file(f"{base_url}/{candidate}", out_file_path):
                     downloaded += 1
                     break
+            if phase.startswith("throughput"):
+                for component in ("containerd", "cilium-agent"):
+                    for kind in ("pprof", "trace"):
+                        name = f"{kind}-{component}-{safe}.{kind}"
+                        path = output_dir / name
+                        path.unlink(missing_ok=True)
+                        if download_file(f"{base_url}/{name}", path):
+                            downloaded += 1
 
     print(f"\nCompleted downloading {downloaded} files successfully.")
 

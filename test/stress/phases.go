@@ -51,9 +51,9 @@ type stressTest struct {
 	warmPoolClient dynamic.ResourceInterface
 	claimClient    dynamic.ResourceInterface
 	namespace      string
-	// profiler captures apiserver CPU profiles during throughput levels
+	// profiler captures API server and worker profiles
 	// (nil when --profile-apiserver is false).
-	profiler *apiserverProfiler
+	profiler *clusterProfiler
 	// ctrlProfiler captures controller CPU/heap profiles during the
 	// claims-warm burst (nil when --profile-controller is false or the
 	// phase does not run).

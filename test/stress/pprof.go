@@ -17,7 +17,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,28 +30,29 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/portforward"
 )
 
-// apiserverProfiler captures Go CPU profiles from the kube-apiserver's
-// /debug/pprof endpoint during test phases. Motivation: at ~87 sandboxes/s
-// the apiserver burns 4.5-5.5 cores of the single control-plane node's 8,
-// and that CPU pressure inflates every client's observed API latency
+// clusterProfiler captures Go profiles from kube-apiserver and one worker.
+// At ~87 sandboxes/s the API server uses 4.5-5.5 of the control plane's
+// 8 cores. That CPU pressure inflates every client's observed API latency
 // (etcd update 4.4 -> 16ms, PUT sandboxes 8 -> 43ms across the sweep).
-// Profiling overhead is a few percent for the duration of the capture.
 //
-// Requires the admin kubeconfig (cluster-admin covers the /debug/pprof/*
-// nonResourceURLs); capture failures are logged and never fail the run.
-type apiserverProfiler struct {
+// The admin kubeconfig grants access to /debug/pprof/* and pods/portforward.
+// Capture failures never fail the run.
+type clusterProfiler struct {
+	config    *rest.Config
+	cluster   *ClusterInfo
 	kube      *kubernetes.Clientset
 	outputDir string
 }
 
-func newAPIServerProfiler(restConfig *rest.Config, outputDir string) (*apiserverProfiler, error) {
+func newClusterProfiler(restConfig *rest.Config, outputDir string, cluster *ClusterInfo) (*clusterProfiler, error) {
 	kube, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("building kubernetes client: %w", err)
 	}
-	return &apiserverProfiler{kube: kube, outputDir: outputDir}, nil
+	return &clusterProfiler{kube: kube, config: restConfig, outputDir: outputDir, cluster: cluster}, nil
 }
 
 // fileSafePhase flattens a phase name for embedding in artifact filenames:
@@ -76,7 +79,7 @@ func fileSafePhase(phase PhaseName) string {
 // pprof-apiserver-<phase>.pprof (the standard pprof format: gzip-compressed
 // profile.proto). Synchronous; run it in a goroutine alongside the phase.
 // Analyze with: go tool pprof -top <file>.
-func (p *apiserverProfiler) CaptureCPUProfile(ctx context.Context, phase PhaseName, delay, duration time.Duration) {
+func (p *clusterProfiler) CaptureCPUProfile(ctx context.Context, phase PhaseName, delay, duration time.Duration) {
 	select {
 	case <-time.After(delay):
 	case <-ctx.Done():
@@ -103,6 +106,94 @@ func (p *apiserverProfiler) CaptureCPUProfile(ctx context.Context, phase PhaseNa
 		return
 	}
 	log.Printf("[pprof] captured apiserver CPU profile for %s (%d bytes)", phase, len(raw))
+}
+
+// The host-network node-exporter pod lets us reach the worker's loopback
+// ports without exposing debug endpoints on the cluster network.
+func (p *clusterProfiler) captureWorker(ctx context.Context, phase PhaseName, delay, duration time.Duration) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(delay):
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() { p.captureComponent(ctx, phase, "containerd", 6061, duration) })
+	if p.cluster.cilium {
+		wg.Go(func() { p.captureComponent(ctx, phase, "cilium-agent", 6060, duration) })
+	}
+	wg.Wait()
+}
+
+func (p *clusterProfiler) captureComponent(ctx context.Context, phase PhaseName, component string, port int, duration time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, duration+15*time.Second)
+	defer cancel()
+	addr, err := p.forwardPort(ctx, port)
+	if err != nil {
+		log.Printf("[pprof] forwarding %s for %s: %v", component, phase, err)
+		return
+	}
+
+	name := component + "-" + fileSafePhase(phase)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		captureProfile(ctx, addr+"/profile", duration, filepath.Join(p.outputDir, "pprof-"+name+".pprof"))
+	})
+	captureProfile(ctx, addr+"/trace", 5*time.Second, filepath.Join(p.outputDir, "trace-"+name+".trace"))
+	wg.Wait()
+}
+
+func (p *clusterProfiler) forwardPort(ctx context.Context, port int) (string, error) {
+	url := p.kube.CoreV1().RESTClient().Post().Namespace("kube-system").Resource("pods").
+		Name(p.cluster.workerExporter).SubResource("portforward").URL()
+	dialer, err := portforward.NewSPDYOverWebsocketDialerForStreaming(url, p.config)
+	if err != nil {
+		return "", err
+	}
+	ready := make(chan struct{})
+	forward, err := portforward.NewOnAddressesForStreamingWithContext(ctx, dialer, []string{"127.0.0.1"}, []string{":" + strconv.Itoa(port)}, ready, io.Discard, os.Stderr)
+	if err != nil {
+		return "", err
+	}
+	done := make(chan error, 1)
+	go func() { done <- forward.ForwardPorts() }()
+	select {
+	case err := <-done:
+		return "", err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-ready:
+	}
+	ports, err := forward.GetPorts()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/debug/pprof", ports[0].Local), nil
+}
+
+func captureProfile(ctx context.Context, endpoint string, duration time.Duration, path string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s?seconds=%d", endpoint, duration/time.Second), nil)
+	if err != nil {
+		log.Printf("[pprof] %v", err)
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log.Printf("[pprof] %s: %v", path, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[pprof] %s: %s", path, resp.Status)
+		return
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err == nil {
+		err = os.WriteFile(path, data, 0o644)
+	}
+	if err != nil {
+		log.Printf("[pprof] %s: %v", path, err)
+	}
 }
 
 // controllerProfiler captures CPU and heap profiles from the agent-sandbox

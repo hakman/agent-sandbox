@@ -21,6 +21,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -394,7 +395,15 @@ func (p *throughputPhase) Run(ctx context.Context, test *stressTest, number Phas
 	if test.profiler != nil {
 		// 5s in to skip the slot-fill burst; levels last >=45s
 		// (ThroughputMinSeconds), so the 20s window lands inside.
-		go test.profiler.CaptureCPUProfile(ctx, p.raw, 5*time.Second, 20*time.Second)
+		const delay, duration = 5 * time.Second, 20 * time.Second
+		profileCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer cancel()
+		wg.Go(func() { test.profiler.CaptureCPUProfile(profileCtx, p.raw, delay, duration) })
+		if test.profiler.cluster.workerExporter != "" {
+			wg.Go(func() { test.profiler.captureWorker(profileCtx, p.raw, delay, duration) })
+		}
 	}
 	return test.runThroughputLevel(ctx, p.raw, number, p.mif)
 }

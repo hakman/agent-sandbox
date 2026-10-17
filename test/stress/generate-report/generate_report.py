@@ -17,6 +17,7 @@ import argparse
 import gzip
 import json
 import os
+import re
 import shutil
 import sys
 from datetime import datetime, timedelta
@@ -1348,7 +1349,7 @@ def main():
         list(input_dir.glob("pprof-*.pprof"))
         + list(input_dir.glob("pprof-*.pb"))
         + list(input_dir.glob("pprof-*.pb.gz")))
-    phase_order = {p["name"]: i for i, p in enumerate(summary.get("phases", []))}
+    phase_order = {re.sub(r"[^A-Za-z0-9._-]", "-", p["name"]): i for i, p in enumerate(summary.get("phases", []))}
     pprof_profiles = []
     for f in pprof_files:
         label = f.name[len("pprof-"):]
@@ -1377,6 +1378,10 @@ def main():
     for f in pprof_files:
         shutil.copy(f, output_dir / f.name)
         print(f"Copied CPU profile: {output_dir / f.name}")
+
+    traces = sorted(input_dir.glob("trace-*.trace"))
+    for trace in traces:
+        shutil.copy(trace, output_dir / trace.name)
 
     # Copy the watch stream so watch.html can fetch and parse it client-side.
     # Always name the copy watch.jsonl, even when the input is watch.jsonl.gz:
@@ -1513,7 +1518,8 @@ def main():
     pprof_ctx = {
         "active_page": "pprof",
         "summary": summary,
-        "pprof_profiles": pprof_profiles
+        "pprof_profiles": pprof_profiles,
+        "traces": [trace.name for trace in traces],
     }
     render_page("pprof.html", "pprof.html", pprof_ctx)
 

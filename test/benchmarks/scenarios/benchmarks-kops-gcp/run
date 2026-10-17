@@ -194,7 +194,8 @@ fi
 # Containerd's CRI and CNI timers expose network setup within sandbox creation.
 # The scraper reaches this host listener through the node-exporter pod proxy.
 kops edit cluster --name "${CLUSTER_NAME}" \
-  --set 'cluster.spec.containerd.configAdditions=metrics.address=0.0.0.0:1338'
+  --set 'cluster.spec.containerd.configAdditions=metrics.address=0.0.0.0:1338' \
+  --set 'cluster.spec.containerd.configAdditions=debug.address=127.0.0.1:6061'
 
 if [[ "${CNI}" == "cilium" ]]; then
   # cilium.enablePrometheusMetrics: serve cilium-agent metrics on :9090 so the
@@ -227,7 +228,8 @@ if [[ "${CNI}" == "cilium" ]]; then
   # ~1.4s per DELETE to the apiserver during churn, ~7s per endpoint create in
   # total, while the apiserver itself answered in ~20ms.
   kubectl --namespace kube-system patch configmap cilium-config --type merge \
-    --patch '{"data":{"api-rate-limit":"endpoint-create=rate-limit:100/s,rate-burst:100,parallel-requests:32,auto-adjust:false","k8s-client-qps":"50","k8s-client-burst":"100"}}'
+    --patch '{"data":{"api-rate-limit":"endpoint-create=rate-limit:100/s,rate-burst:100,parallel-requests:32,auto-adjust:false","k8s-client-qps":"50","k8s-client-burst":"100",
+      "pprof":"true","pprof-address":"127.0.0.1","pprof-port":"6060"}}'
   # kOps deploys the cilium DaemonSet with updateStrategy=OnDelete, so
   # "rollout restart" never recreates the pods (and "rollout status" errors
   # out). Delete the agent pods so the DaemonSet brings them back with the

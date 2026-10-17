@@ -25,7 +25,7 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/d3-flame-graph@4/dist/d3-flamegraph.css">
 <div class="card">
     <div class="card-title">
-        <span>kube-apiserver CPU profile</span>
+        <span>CPU profile</span>
         <span>
             <span class="badge badge-search" id="profile-search-info" hidden></span>
             <span class="badge badge-zoom" id="profile-zoom-info" hidden></span>
@@ -144,9 +144,20 @@
     <div class="card-title">No CPU profiles in this run</div>
     <div class="card-desc">
         No <code>pprof-*.pprof</code> files were found in the input directory. The stress tool
-        captures a kube-apiserver CPU profile during each throughput level when
+        captures a CPU profile during each throughput level when
         <code>--profile-apiserver</code> is enabled (the default).
     </div>
+</div>
+{% endif %}
+{% if traces %}
+<div class="card">
+    <div class="card-title">Go execution traces</div>
+    <p>Use <code>go tool trace &lt;file&gt;</code> to inspect goroutine waits during sandbox churn.</p>
+    <ul>
+    {% for trace in traces %}
+        <li><a href="{{ trace }}">{{ trace }}</a></li>
+    {% endfor %}
+    </ul>
 </div>
 {% endif %}
 {% endblock %}
